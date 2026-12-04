@@ -62,6 +62,10 @@ The datapackages can be downloaded from [Zenodo](https://doi.org/10.5281/zenodo.
 8. Make sure GAMS is installed and licensed and that gamspath is set correctly in the config file
 9. Run `snakemake -c all --configfile config/config_ci.yaml`. Specify your own config file by changing the file name
 
+## Climate-robust pathways
+
+See [README_robust_pathways.md](README_robust_pathways.md).
+
 ## Documentation
 
 [Documentation](https://highres-europe-wf.readthedocs.io/en/latest/)

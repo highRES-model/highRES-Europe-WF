@@ -1,0 +1,154 @@
+# Climate-robust pathways on a SLURM cluster.
+# Each milestone runs in three steps:
+# 1. inputs: retire old plants and set the milestone's limits
+# 2. robust loop: solve the milestone
+# 3. ledger: carry what was built to the next milestone
+# How to run: README, section Climate-robust pathways.
+
+# Each milestone's capacity ledger.
+target: "capacity_ledger.csv"
+
+paths:
+  gams: /path/to/gams/  # needs slash at the end
+  shared_input: shared_input
+  abs_shared_code: resources/highRES-Europe-GAMS/
+  results: work
+
+robust:
+  enabled: true
+  # The realisations: C2E weather years relative to the milestone, from -4
+  # to 4.
+  weather_years: [-4, -3, -2, -1, 0, 1, 2, 3, 4]
+  # ENS tolerance, as a share of each realisation's annual demand. Each value
+  # is its own pathway. After the first expansion the loop stops once every
+  # realisation is under it. Don't set to zero! Quote values under 0.0001:
+  # YAML reads 0.00002 as 2e-05, which is no valid folder name here.
+  tolerances: ["0.00002"]
+  # The most ranks per milestone.
+  max_iter: 5
+  # The SLURM job of one milestone. cores = realisations x CPLEX threads.
+  cores: 54
+  mem_mb: 180000
+  runtime: "12h"
+
+parameters:
+  # developer keeps the shared inputs, so a restarted or later milestone
+  # doesn't make finished ones rerun. Needed because each milestone is a
+  # separate SLURM job.
+  mode: ["developer"]
+  # The weather year of each milestone's own inputs: the milestone year.
+  years: ["2030", "2035", "2040", "2045", "2050"]
+  # Solar, wind, hydro and demand from C2E instead of ERA5. Land
+  # availability and the CF cutoffs stay on the ERA5 weather of
+  # base_land_year.
+  c2e_data: True
+  base_land_year: 2010
+  c2e_cf_path: /path/to/c2e/capacity_factor_profiles/
+  c2e_dem_path: /path/to/c2e/demand_profiles/
+  # historical member, used for weather years before 2015
+  c2e_member: "A"
+  # SWT120_3600, SWT142_3150 or E-126_7580
+  c2e_turbine_onshore: SWT120_3600
+  c2e_turbine_offshore: SWT120_3600
+  # slow, linear or fast. Each value is its own pathway, in folder <speed>.
+  c2e_dem_elec_scenarios: ["slow"]
+  spatials: ["region"]
+
+  windoff_floating: True
+  power_system_scenario: ["BASE"]
+  energy_system_scenario: ["BASE"]
+
+  planning_horizons: ["2030", "2035", "2040", "2045", "2050"]
+
+  baseline_year: 2026
+
+  gen_growth_seed_mw:
+    Solar: 1000
+    Windonshore: 1000
+    Windoffshore: 1000
+    WindoffshoreFloat: 1000
+    HydroRoR: 1000
+
+  # Options: "Baseline", "EarlyAcc", "LateAcc"
+  growth_rate_scenarios: ["Baseline"]
+
+  # Options: "intensity", "budget"
+  co2_target_type: "intensity"
+
+  # Options: "all"
+  co2_target_extent: "all"
+
+  emission_scenarios: ["BASE"]
+  solar_scenarios: ["low"]
+  wind_scenarios: ["low"]
+
+  # Options: "FREE", "TYNDP", "TYNDP1.5X", "TYNDP2X"
+  transmission_scenarios: ["FREE", "TYNDP"]
+
+  # Options: "OFF","TYNDP","USER"
+  # TYNDP applies the limits of transmission_scenarios. Must be a string.
+  trans_inv: "TYNDP"
+
+  # Only used if trans_inv set to USER
+  trans_cap_lim: 20
+
+  bias_correction: True
+
+  elevation_excl: False
+  onshore_slope_excl: True
+  include_rooftop: True
+
+  unit_commitment: "OFF"
+  frequency_response: "OFF"
+  store_uc: "OFF"
+
+  emis_price: 0
+  store_initial_level: 0.5
+  store_final_level: 0.5
+  hydro_res_initial_fill: 0.8
+  hydro_res_min: 0.5
+  pgen: 20.0
+
+  # 0 with C2E: the cutoffs are already in the C2E capacity factors
+  cutoff_solar: 0
+  cutoff_onwind: 0
+  cutoff_offwind: 0
+
+  # MM-DD, end date included.
+  date_range: ["01-01", "12-31"]
+
+  EV: "OFF"
+  EV_scenario: ["BASE"]
+  EV_flex_scenarios: [0]
+  V2G: "OFF"
+  EV_soc_max: 0.8
+  # Minimum state of charge, one value per hour of the day.
+  EV_soc_min: [0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.7, 0.2, 0.2, 0.2, 0.2,
+               0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2]
+
+  aggregated_regions: ["AT", "BE", "BG", "CH", "CZ", "DE", "DK", "EE", "ES", "FI",
+                       "FR", "UK", "GR", "HR", "HU", "IE", "IT", "LT", "LV",
+                       "NL", "NO", "PL", "PT", "RO", "SE", "SI", "SK"]
+  solar_clc: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 23, 24, 25, 30, 31, 33, 34,
+              35, 36, 37, 38, 39, 40, 41, 42, 43, 44]
+  onwind_clc_no_buffer: [3, 4, 5, 7, 8, 9, 10, 11, 23, 24, 25, 34, 35, 36, 37,
+                         38, 39, 40, 41]
+  onwind_clc_buffer: {1: 1000, 2: 1000, 6: 5000}
+  windturbines:
+    onshore: "Vestas_V112_3MW"
+    offshore_bottom: "NREL_ReferenceTurbine_2020ATB_15MW_offshore"
+    offshore_float: "NREL_ReferenceTurbine_2020ATB_15MW_offshore"
+
+  wind_smooth: False
+  windon_af: 0.95
+  windoff_bottom_af: 0.95
+  windoff_floating_af: 0.95
+  solarpv_af: 0.9 # not in use as of now.
+
+cplex_options:
+  lpmethod: 4
+  solutiontype: 2
+  threads: 6
+  predual: -1   # predual -1 makes it much faster.
+  BarOrder: 3
+  barepcomp: 1E-6

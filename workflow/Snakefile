@@ -15,11 +15,14 @@ include_rooftop=config["parameters"]["include_rooftop"]
 
 inputyears = config["parameters"]["years"]
 
-base_land_year = config["parameters"]["base_land_year"]
-c2e_data = config["parameters"]["c2e_data"]
-c2e_cf_path = pathlib.Path(config["parameters"]["c2e_cf_path"])
-c2e_dem_path = pathlib.Path(config["parameters"]["c2e_dem_path"])
-c2e_member = config["parameters"]["c2e_member"]
+# C2E climate data. Optional, so configs without it still work
+c2e_data = config["parameters"].get("c2e_data", False)
+base_land_year = config["parameters"].get("base_land_year", 2010)
+c2e_cf_path = pathlib.Path(config["parameters"].get("c2e_cf_path", ""))
+c2e_dem_path = pathlib.Path(config["parameters"].get("c2e_dem_path", ""))
+c2e_member = config["parameters"].get("c2e_member", "A")
+c2e_turbine_onshore = config["parameters"].get("c2e_turbine_onshore", "SWT120_3600")
+c2e_turbine_offshore = config["parameters"].get("c2e_turbine_offshore", "E-126_7580")
 
 # TODO: make grid_regions work
 grid_regions = []
@@ -60,7 +63,6 @@ wind_smooth = config["parameters"]["wind_smooth"]
 windon_af = config["parameters"]["windon_af"]
 windoff_bottom_af = config["parameters"]["windoff_bottom_af"]
 windoff_floating_af = config["parameters"]["windoff_floating_af"]
-solarpv_af = config["parameters"]["solarpv_af"]
 
 # Generate all combinations of spatials, psys/esys scenarios 
 # combinations = list(itertools.product(spatials, psys_scenarios, esys_scenarios))
@@ -131,7 +133,7 @@ abs_gams_code_path = cwd / pathlib.Path(config["paths"]["abs_shared_code"])
 scenario_exclusions_path = "resources/scenario_exclusions/"
 
 # Relative path to the results
-# TODO: Vetle: --directory, flag for � sette results directory?
+# TODO: Vetle: --directory, flag for å sette results directory?
 # resultspath = "results/"
 resultspath = cwd / pathlib.Path(config["paths"]["results"])
 pathlib.Path(resultspath).mkdir(parents=True, exist_ok=True)
@@ -153,11 +155,37 @@ pathway_scenarios.loc[:, ["solar_scenario", "wind_scenario", "transmission_scena
 # sharedpath=resultspath / "{year}_{spatial}"
 pathwaypath = "{solar_scenario}_{wind_scenario}_{transmission_scenario}_{emission_scenario}_{growth_scenario}_{ev_flex_scenario}"
 modelpath=resultspath / "{psys_scenario}_{esys_scenario}_{spatial}" / pathwaypath
+
+# pathways
+# with C2E, every electrification speed is its own pathway, in folder <speed>.
+# with the robust loop on, so is every value in robust.tolerances, in folder
+# tol<value> inside it
+electrifications = []
+if c2e_data:
+    electrifications = config["parameters"].get("c2e_dem_elec_scenarios", ["linear"])
+    modelpath = modelpath / "{electrification}"
+robust = config.get("robust", {})
+robust_on = robust.get("enabled", False)
+tolerances = []
+realisation_years = []
+if robust_on and not c2e_data:
+    raise ValueError("robust.enabled needs parameters.c2e_data: True, "
+                     "the realisations are C2E weather years")
+if robust_on:
+    tolerances = [str(t) for t in robust["tolerances"]]
+    modelpath = modelpath / "tol{tolerance}"
+    realisation_years = [str(int(h) + o) for h in planning_horizons for o in robust["weather_years"]]
+
 sharedpath=resultspath / "{year}_{spatial}_{solar_scenario}_{wind_scenario}" # added solar and wind scenarios for wildcards
+# with C2E, land availability comes from the base land year's weather only, so
+# it is built once instead of once per weather year
+landpath = sharedpath
+if c2e_data:
+    landpath = resultspath / f"{base_land_year}_{{spatial}}_{{solar_scenario}}_{{wind_scenario}}"
 horizonpath=modelpath / "{horizon}_{year}"
 wildcard_constraints:
     horizon="|".join(planning_horizons),
-    year="|".join(sorted(set(years))),
+    year="|".join(sorted(set(years) | set(realisation_years))),
     psys_scenario="[^/]+",
     esys_scenario="[^/]+",
     spatial="[^/]+",
@@ -167,6 +195,8 @@ wildcard_constraints:
     emission_scenario="[^/]+",
     growth_scenario="[^/]+",
     ev_flex_scenario="[^/]+",
+    tolerance="[0-9.]+",  # pathways
+    electrification="[a-z]+",  # pathways
 
 localrules:
     all,
@@ -174,8 +204,8 @@ localrules:
     build_technoeconomic_inputs,
     build_zones_file,
     build_shapes,
-    build_vre_cf_grid,
-    build_vre_land_avail,
+    # build_vre_cf_grid,
+    # build_vre_land_avail,
     build_vre_cf_inputs,
     build_vre_areas_file,
     build_vre_file,
@@ -194,9 +224,17 @@ localrules:
     # run_gams,
 
 
+# pathways
+# Fill in the speeds and tolerances first, then the scenarios as usual.
+all_targets = str(horizonpath / config["target"])
+if electrifications:
+    all_targets = expand(all_targets, electrification=electrifications, allow_missing=True)
+if tolerances:
+    all_targets = expand(all_targets, tolerance=tolerances, allow_missing=True)
+
 rule all:
     input:
-        expand(horizonpath / config["target"], zip, psys_scenario=psys_scenarios, esys_scenario=esys_scenarios,
+        expand(all_targets, zip, psys_scenario=psys_scenarios, esys_scenario=esys_scenarios,
         year=years, spatial=spatials, horizon=pathway_horizons,
         solar_scenario=solar_scenarios, wind_scenario=wind_scenarios, transmission_scenario=transmission_scenarios,
         emission_scenario=emission_scenarios, growth_scenario=growth_scenarios, ev_flex_scenario=ev_flex_scenarios)    
@@ -265,7 +303,6 @@ rule build_vre_cf_grid:
         windon_af=windon_af,
         windoff_bottom_af=windoff_bottom_af,
         windoff_floating_af=windoff_floating_af,
-        solarpv_af=solarpv_af,
     notebook:
         "notebooks/highRES-build_vre_cf_grid.ipynb"
 
@@ -292,39 +329,39 @@ rule build_vre_land_avail:
         # to an extra rule and have an input function conditional on the
         # wildcard spatial for that rule
         cf_exclusion_solar=(
-            sharedpath / "cf_exclusion_solar.tif"
+            landpath / "cf_exclusion_solar.tif"
             if user_mode == "developer" and cutoff_values["solar"] > 0.
-            else temp(sharedpath / "cf_exclusion_solar.tif")
+            else temp(landpath / "cf_exclusion_solar.tif")
             if cutoff_values["solar"] > 0.
             else []
         ),
         cf_exclusion_windon=(
-            sharedpath / "cf_exclusion_windon.tif"
+            landpath / "cf_exclusion_windon.tif"
             if user_mode == "developer" and cutoff_values["onwind"] > 0.
-            else temp(sharedpath / "cf_exclusion_windon.tif")
+            else temp(landpath / "cf_exclusion_windon.tif")
             if cutoff_values["onwind"] > 0.
             else []
         ),
         cf_exclusion_windoff=(
-            sharedpath / "cf_exclusion_windoff.tif"
+            landpath / "cf_exclusion_windoff.tif"
             if user_mode == "developer" and cutoff_values["offwind"] > 0.
-            else temp(sharedpath / "cf_exclusion_windoff.tif")
+            else temp(landpath / "cf_exclusion_windoff.tif")
             if cutoff_values["offwind"] > 0.
             else []
         ),
         cf_exclusion_windoff_floating=(
-            sharedpath / "cf_exclusion_windoff_floating.tif"
+            landpath / "cf_exclusion_windoff_floating.tif"
             if user_mode == "developer" and windoff_floating and cutoff_values["offwind"] > 0.
-            else temp(sharedpath / "cf_exclusion_windoff_floating.tif")
+            else temp(landpath / "cf_exclusion_windoff_floating.tif")
             if windoff_floating and cutoff_values["offwind"] > 0.
             else []
         ),
         indreg=(
-            sharedpath / "indices_region.csv"
+            landpath / "indices_region.csv"
             if user_mode == "developer"
-            else temp(sharedpath / "indices_region.csv")
+            else temp(landpath / "indices_region.csv")
         ),
-        grid_areas=sharedpath / "grid_areas.csv",
+        grid_areas=landpath / "grid_areas.csv",
     resources:
         mem_mb=50000,  # TODO: Find out how much this rule needs,
         # should be constant (regional/grid)
@@ -343,20 +380,20 @@ rule build_vre_land_avail:
 
 def path_cf(wildcards):
     if int(wildcards.year) < 2015:
-        cf_path = c2e_cf_path / "historical" / c2e_member
+        cf_path = c2e_cf_path / "historical" / c2e_member / "historical" / c2e_member / "output_variables"
         return [
             cf_path / "PV_{year}.csv",
-            cf_path / "Wind-power_{year}_SWT120_3600_onshore_True_density_corrected.csv",
-            cf_path / "Wind-power_{year}_E-126_7580_onshore_False_density_corrected.csv",
-            cf_path / "Wind-power_{year}_E-126_7580_onshore_False_density_corrected.csv" if windoff_floating else [],
+            cf_path / f"Wind-power_{{year}}_{c2e_turbine_onshore}_onshore_True_density_corrected.csv",
+            cf_path / f"Wind-power_{{year}}_{c2e_turbine_offshore}_onshore_False_density_corrected.csv",
+            cf_path / f"Wind-power_{{year}}_{c2e_turbine_offshore}_onshore_False_density_corrected.csv" if windoff_floating else [],
         ]
 
     cf_path = c2e_cf_path / "future_ssp245"
     return [
         cf_path / "PV_{year}.csv",
-        cf_path / "Wind-power_{year}_SWT120_3600_onshore_True_density_corrected.csv",
-        cf_path / "Wind-power_{year}_E-126_7580_onshore_False_density_corrected.csv",
-        cf_path / "Wind-power_{year}_E-126_7580_onshore_False_density_corrected.csv" if windoff_floating else [],
+        cf_path / f"Wind-power_{{year}}_{c2e_turbine_onshore}_onshore_True_density_corrected.csv",
+        cf_path / f"Wind-power_{{year}}_{c2e_turbine_offshore}_onshore_False_density_corrected.csv",
+        cf_path / f"Wind-power_{{year}}_{c2e_turbine_offshore}_onshore_False_density_corrected.csv" if windoff_floating else [],
     ]
 
 rule build_vre_cf_inputs:
@@ -405,6 +442,9 @@ rule build_vre_cf_inputs:
         include_rooftop=include_rooftop,
         windoff_floating=windoff_floating,
         c2e_data=c2e_data,
+        windon_af=windon_af,
+        windoff_bottom_af=windoff_bottom_af,
+        windoff_floating_af=windoff_floating_af,
     notebook:
         "notebooks/highRES-build_vre_cf_inputs.ipynb"
 
@@ -414,20 +454,16 @@ def resolve_prior_ledger(wildcards):
         return []
     prior_horizon = planning_horizons[idx - 1]
     prior_year = years[idx - 1]
-    # scenario_path = resultspath / f"{wildcards.psys_scenario}_{wildcards.esys_scenario}_{wildcards.spatial}_{wildcards.solar_scenario}_{wildcards.wind_scenario}_{wildcards.transmission_scenario}_{wildcards.emission_scenario}_{wildcards.growth_scenario}"
-    scenario_path = resultspath / (
-                f"{wildcards.psys_scenario}_{wildcards.esys_scenario}_{wildcards.spatial}/"
-                f"{wildcards.solar_scenario}_{wildcards.wind_scenario}_{wildcards.transmission_scenario}_"
-                f"{wildcards.emission_scenario}_{wildcards.growth_scenario}_{wildcards.ev_flex_scenario}"
-                )
+    # pathways
+    # Built from modelpath, so it includes the tol<value> folder.
+    scenario_path = pathlib.Path(str(modelpath).format(**dict(wildcards.items())))
     return scenario_path / f"{prior_horizon}_{prior_year}" / "capacity_ledger.csv"
-    # return modelpath / f"{prior_horizon}_{prior_year}" / "capacity_ledger.csv" # Is it better in this way?
 
 def path_dem(wildcards):
     if int(wildcards.year) < 2015:
         file = f"demand_GWh_currentelectrification_Member{c2e_member}_WY{wildcards.year}.csv"
     else:
-        file = "demand_GWh_linear_MY{horizon}_WY{year}.csv"
+        file = "demand_GWh_{electrification}_MY{horizon}_WY{year}.csv"
     return c2e_dem_path / file
 
 rule build_technoeconomic_inputs:
@@ -436,7 +472,7 @@ rule build_technoeconomic_inputs:
         "resources/highres_scenarios.xls",
         "resources/highres_technoeconomic_database.ods",
         europedemandcsvlocation=(
-            shared_input_path / "resources/europe_demand_{esys_scenario}_{horizon}.csv" if not c2e_data 
+            "resources/europe_demand_{esys_scenario}_{horizon}.csv" if not c2e_data
             else path_dem
         ),
         co2_targets_db="resources/europe_co2_targets.csv",
@@ -470,7 +506,7 @@ rule build_technoeconomic_inputs:
 
 def path_hydro(wildcards):
     if int(wildcards.year) < 2015:
-        cf_path = c2e_cf_path / "historical" / c2e_member
+        cf_path = c2e_cf_path / "historical" / c2e_member / "historical" / c2e_member / "output_variables"
         return {
             "inflow_res": cf_path / "hydro_inflow_{year}.csv",
             "inflow_ror": cf_path / "hydro_ror_{year}.csv",
@@ -562,7 +598,8 @@ rule build_vre_areas_file:
             if windoff_floating
             else []
         ),
-        data2dd=pathlib.Path(workflow.basedir) / "scripts",
+        # pathways: ancient, so editing the scripts doesn't make every milestone rerun
+        data2dd=ancient(pathlib.Path(workflow.basedir) / "scripts"),
         technoeconomic_database="resources/highres_technoeconomic_database.ods",
     output:
         sharedpath / "vre_areas_{year}_.dd",
@@ -697,7 +734,8 @@ rule build_ev_inputs:
         "resources/ev_data/EV_driving_demand_kWh.csv",
         "resources/ev_data/EV_charging_demand_to_EV_kWh.csv",
         ev_scenarios="resources/ev_data/ev_scenarios.csv",
-        data2dd=pathlib.Path(workflow.basedir) / "scripts",
+        # pathways: ancient, so editing the scripts doesn't make every milestone rerun
+        data2dd=ancient(pathlib.Path(workflow.basedir) / "scripts"),
     output:
         horizonpath / "ev_data.dd",
     params:
@@ -748,41 +786,58 @@ rule build_inputs:
 # the model has run, need to be listed as an input both here and in the rule
 # "build_inputs". If they are only listed in "build_inputs", but not here, they
 # would be deleted before the model runs and so the run breaks.
+gams_inputs = [
+    shared_code_path + "highres.gms",
+    shared_code_path + "highres_data_input.gms",
+    shared_code_path + "highres_hydro.gms",
+    shared_code_path + "highres_results.gms",
+    shared_code_path + "highres_storage_setup.gms",
+    shared_code_path + "highres_storage_uc_setup.gms",
+    shared_code_path + "highres_uc_setup.gms",
+    # pathways
+    shared_code_path + "highres_fix_fleet.gms",
+    shared_code_path + "highres_fleet_from_inputs.gms",
+    horizonpath / "inputs.finished",
+    sharedpath / "vre_{year}_.gdx",
+]
+
+# pathways
+# The settings of a solve, shared by run_gams and run_robust_loop so both
+# solve a milestone the same way. gams_args.py turns them into GAMS arguments.
+gams_params = dict(
+    gamspath=gamspath,
+    #co2intensity=config["parameters"]["co2target"],
+    co2_target_type=config["parameters"]["co2_target_type"],
+    co2_target_extent=config["parameters"]["co2_target_extent"],
+    energy_system_scenario=lambda wildcards: wildcards.esys_scenario,
+    sharedcodepath=abs_gams_code_path,
+    outname="results",
+    store_initial_level=config["parameters"]["store_initial_level"],
+    store_final_level=config["parameters"]["store_final_level"],
+    hydro_res_initial_fill=config["parameters"]["hydro_res_initial_fill"],
+    hydro_res_min=config["parameters"]["hydro_res_min"],
+    pgen=config["parameters"]["pgen"],
+    emis_price=config["parameters"]["emis_price"],
+    trans_inv=config["parameters"]["trans_inv"],
+    trans_cap_lim=config["parameters"]["trans_cap_lim"],
+    unit_commitment=config["parameters"]["unit_commitment"],
+    frequency_response=config["parameters"]["frequency_response"],
+    store_uc=config["parameters"]["store_uc"],
+    EV=config["parameters"]["EV"],
+    EV_flex = "{ev_flex_scenario}",
+    V2G=config["parameters"]["V2G"],
+    EV_soc_max=config["parameters"]["EV_soc_max"],
+)
+
 rule run_gams:
     input:
-        shared_code_path + "highres.gms",
-        shared_code_path + "highres_data_input.gms",
-        shared_code_path + "highres_hydro.gms",
-        shared_code_path + "highres_results.gms",
-        shared_code_path + "highres_storage_setup.gms",
-        shared_code_path + "highres_storage_uc_setup.gms",
-        shared_code_path + "highres_uc_setup.gms",
-        horizonpath / "inputs.finished",
-        sharedpath / "vre_{year}_.gdx",
+        gams_inputs,
     params:
-        gamspath=gamspath,
+        **gams_params,
         horizonpath=lambda wildcards, output: str(pathlib.Path(output.modelresults).parent),
-        #co2intensity=config["parameters"]["co2target"],
-        co2_target_type=config["parameters"]["co2_target_type"],
-        co2_target_extent=config["parameters"]["co2_target_extent"],
-        energy_system_scenario=lambda wildcards: wildcards.esys_scenario,
-        sharedcodepath=abs_gams_code_path,
-        outname="results",
-        store_initial_level=config["parameters"]["store_initial_level"],
-        store_final_level=config["parameters"]["store_final_level"],
-        hydro_res_initial_fill=config["parameters"]["hydro_res_initial_fill"],
-        hydro_res_min=config["parameters"]["hydro_res_min"],
-        pgen=config["parameters"]["pgen"],
-        emis_price=config["parameters"]["emis_price"],
-        trans_inv=config["parameters"]["trans_inv"],
-        trans_cap_lim=config["parameters"]["trans_cap_lim"],
-        unit_commitment=config["parameters"]["unit_commitment"],
-        frequency_response=config["parameters"]["frequency_response"],
-        store_uc=config["parameters"]["store_uc"],
-        EV=config["parameters"]["EV"],
-        EV_flex = "{ev_flex_scenario}",
-        V2G=config["parameters"]["V2G"],
-        EV_soc_max=config["parameters"]["EV_soc_max"],
+    # pathways
+    # The job's cores are the CPLEX threads.
+    threads: config["cplex_options"]["threads"]
     resources:
         mem_mb=50000,
     log:
@@ -793,6 +848,47 @@ rule run_gams:
         # modelresultsdd=protected(modelpath / "results.db"),
     script:
         "scripts/run_gams.py"
+
+
+# pathways
+# With robust.enabled, a milestone is solved by the robust loop in
+# pathway_step.py instead of one expansion. Both rules write results.gdx, so
+# ruleorder picks this one and the rules after it don't change.
+if robust_on:
+
+    ruleorder: run_robust_loop > run_gams
+
+    # A realisation is the milestone's input set for one C2E weather year,
+    # built by the usual rules in folder <milestone>_<weather year>.
+    def realisation_inputs(wildcards):
+        w = dict(wildcards.items())
+        return [
+            str(horizonpath / "inputs.finished").format(**{**w, "year": str(int(wildcards.horizon) + o)})
+            for o in robust["weather_years"]
+        ]
+
+    rule run_robust_loop:
+        input:
+            gams_inputs,
+            realisations=realisation_inputs,
+        params:
+            **gams_params,
+            horizonpath=lambda wildcards, output: str(pathlib.Path(output.modelresults).parent),
+            tolerance=lambda wildcards: float(wildcards.tolerance),
+            max_iter=robust["max_iter"],
+            scriptsdir=pathlib.Path(workflow.basedir) / "scripts",
+        # One job for the whole milestone. The dispatches of a rank run at
+        # the same time, so cores = realisations x CPLEX threads.
+        threads: robust["cores"]
+        resources:
+            mem_mb=robust["mem_mb"],
+            runtime=robust["runtime"],
+        log:
+            str(horizonpath) + "/robust.log",
+        output:
+            modelresults=protected(horizonpath / "results.gdx"),
+        script:
+            "scripts/run_robust_loop.py"
 
 
 rule convert_results:
@@ -812,7 +908,8 @@ rule build_capacity_ledger:
         zones="resources/zones.csv",
         results_gdx=rules.run_gams.output.modelresults,
         prior_ledger=resolve_prior_ledger,
-        data2dd=pathlib.Path(workflow.basedir) / "scripts",
+        # pathways: ancient, so editing the scripts doesn't make every milestone rerun
+        data2dd=ancient(pathlib.Path(workflow.basedir) / "scripts"),
         gen_database="resources/gen_database.csv",
     output:
         ledger=horizonpath / "capacity_ledger.csv",
